@@ -13,6 +13,7 @@ from typing import Sequence, cast
 import meshio
 import nibabel as nib
 import numpy as np
+from scipy import ndimage
 from nibabel.spatialimages import SpatialImage
 
 from .mesh import tetrahedralize
@@ -44,9 +45,14 @@ def _filter_labels(
     image: SpatialImage,
     include_labels: Sequence[int] | None,
     exclude_labels: Sequence[int] | None,
+    unify_labels: bool = False,
 ) -> SpatialImage:
-    """Return an image with labels outside the selection set to zero."""
-    if include_labels is None and exclude_labels is None:
+    """Apply label selection and optionally collapse retained labels to one."""
+    if (
+        include_labels is None
+        and exclude_labels is None
+        and not unify_labels
+    ):
         return image
 
     data = np.asanyarray(image.dataobj).copy()
@@ -54,9 +60,51 @@ def _filter_labels(
         data[~np.isin(data, include_labels)] = 0
     elif exclude_labels is not None:
         data[np.isin(data, exclude_labels)] = 0
+    if unify_labels:
+        data[data != 0] = 1
     return cast(
         SpatialImage,
         image.__class__(data, image.affine, image.header.copy()),
+    )
+
+
+def _positive_float(value: str) -> float:
+    """Parse a positive finite CLI value."""
+    try:
+        converted = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("value must be a positive finite number") from error
+    if not np.isfinite(converted) or converted <= 0.0:
+        raise argparse.ArgumentTypeError("value must be a positive finite number")
+    return converted
+
+
+def _boundary_sizing_image(
+    image: SpatialImage,
+    min_size: float,
+    max_size: float,
+    ramp_distance: float,
+) -> SpatialImage:
+    """Build a size image that coarsens with distance inside nonzero labels."""
+    mask = np.asanyarray(image.dataobj) != 0
+    affine = np.asarray(image.affine, dtype=np.float64)
+    spacing = np.linalg.norm(affine[:3, :3], axis=0)
+    padded = np.pad(mask, 1, mode="constant", constant_values=False)
+    boundary = padded & ~ndimage.binary_erosion(
+        padded, structure=ndimage.generate_binary_structure(3, 1), border_value=0
+    )
+    distance_to_boundary = ndimage.distance_transform_edt(
+        ~boundary, sampling=spacing
+    )[1:-1, 1:-1, 1:-1]
+    fraction = np.minimum(distance_to_boundary / ramp_distance, 1.0)
+    size_data = min_size + (max_size - min_size) * fraction
+    return cast(
+        SpatialImage,
+        image.__class__(
+            np.ascontiguousarray(size_data, dtype=np.float64),
+            image.affine,
+            image.header.copy(),
+        ),
     )
 
 
@@ -79,11 +127,23 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="output VTU path (default: input name with a .vtu suffix)",
     )
-    parser.add_argument(
+    sizing_group = parser.add_mutually_exclusive_group()
+    sizing_group.add_argument(
         "--tetrahedra-size",
         type=float,
-        default=1.0,
+        default=None,
         help="maximum tetrahedron circumradius in world units (default: 1.0)",
+    )
+    sizing_group.add_argument(
+        "--refine-near-boundary",
+        type=_positive_float,
+        nargs=3,
+        metavar=("MIN_SIZE", "MAX_SIZE", "RAMP_DISTANCE"),
+        help=(
+            "use smaller tetrahedra near the foreground/background border; "
+            "values are positive world-unit minimum size, maximum size, and "
+            "distance over which size grows"
+        ),
     )
     parser.add_argument(
         "--distance",
@@ -112,8 +172,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         metavar="LABEL",
         help="keep only these input labels and set all others to zero",
     )
+    parser.add_argument(
+        "--unify-labels",
+        action="store_true",
+        help="map all retained nonzero labels to 1 after label selection",
+    )
     args = parser.parse_args(argv)
     args.output = args.output or _default_output_path(args.image)
+    if args.refine_near_boundary is not None:
+        min_size, max_size, _ = args.refine_near_boundary
+        if max_size < min_size:
+            parser.error("MAX_SIZE must be greater than or equal to MIN_SIZE")
     if args.output.suffix.lower() != ".vtu":
         parser.error("output path must have a .vtu suffix")
     return args
@@ -136,16 +205,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         image = cast(SpatialImage, nib.load(str(args.image)))
         image = _filter_labels(
-            image, args.include_labels, args.exclude_labels
+            image,
+            args.include_labels,
+            args.exclude_labels,
+            unify_labels=args.unify_labels,
         )
+        if args.refine_near_boundary is not None:
+            min_size, max_size, ramp_distance = args.refine_near_boundary
+            tetrahedra_size: float | SpatialImage = _boundary_sizing_image(
+                image, min_size, max_size, ramp_distance
+            )
+        else:
+            tetrahedra_size = (
+                1.0 if args.tetrahedra_size is None else args.tetrahedra_size
+            )
         result = tetrahedralize(
             image,
-            tetrahedra_size=args.tetrahedra_size,
+            tetrahedra_size=tetrahedra_size,
             distance=args.distance,
             smoothing_sigma=args.smoothing_sigma,
         )
-        print(len(result.vertices))
-        print(len(result.tetrahedra))
         output = meshio.Mesh(
             points=result.vertices,
             cells=[("tetra", result.tetrahedra)],

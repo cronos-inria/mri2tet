@@ -22,11 +22,25 @@ can build a wheel in the same locked environment, run:
 pixi run --locked python -m build --no-isolation --wheel dist/mri2tet-0.1.0.tar.gz
 ```
 
-Building from source with pip outside Pixi is not self-contained: it requires a
-C++17 compiler, CMake, Ninja, pybind11, scikit-build-core, and a CGAL
-installation whose CMake package can be found. The committed Pixi lockfile
-covers `linux-64`; other platforms and Python versions require their own
-validated environment and lockfile.
+Building from source with pip (`pip install mri2tet`) needs a C++17 compiler,
+CMake, Boost, GMP, MPFR and TBB installed on the system, plus network access.
+Unless `CGAL_DIR` is set (as CMake variable or environment variable), the CMake
+build downloads CGAL from
+`https://github.com/CGAL/cgal/archive/<ref>.tar.gz`, where `<ref>` is
+`MRI2TET_CGAL_REF`. It defaults to commit `e168dd60`, a 6.1.4-dev snapshot that
+contains a fix needed by `mri2tet`. This pin should become a release tag once
+CGAL ships that fix. The archive is large, and offline builds fail unless
+`CGAL_DIR` points to a suitable CGAL source tree or installation.
+
+To use an installed CGAL instead, pass `-DMRI2TET_FETCH_CGAL=OFF`, for example:
+
+```sh
+pip install . -C cmake.define.MRI2TET_FETCH_CGAL=OFF
+```
+
+The Pixi workflow sets `CGAL_DIR` itself, so it never triggers the download. The
+committed Pixi lockfile covers `linux-64`; other platforms and Python versions
+require their own validated environment and lockfile.
 
 ## Quick start
 
@@ -47,12 +61,34 @@ FreeSurfer MGH/MGZ image:
 mri2tet segmentation.nii.gz --tetrahedra-size 0.5 --distance 1.0 --smoothing-sigma 0.8
 ```
 
+To refine the mesh near the outer border of the retained labels, use
+`--refine-near-boundary MIN_SIZE MAX_SIZE RAMP_DISTANCE` instead of
+`--tetrahedra-size`. For example:
+
+```sh
+mri2tet segmentation.nii.gz --refine-near-boundary 0.3 2.0 5.0
+```
+
+The three positive values are in world units. The requested circumradius bound
+starts at `MIN_SIZE` near the border and increases linearly with distance until
+it reaches `MAX_SIZE` at `RAMP_DISTANCE`. The distance transform treats all
+nonzero labels as one foreground region and pads the volume so its exterior is
+also background. The distance is measured from boundary voxel centers, so the
+discrete map approximates distance from the continuous segmentation surface.
+The transform uses affine voxel-axis lengths as per-axis
+sampling, which is exact for orthogonal voxel axes but only approximate for a
+sheared affine. `--tetrahedra-size` and `--refine-near-boundary` are mutually
+exclusive.
+
 By default, this writes `segmentation.vtu` beside the input image. Use `-o` to
 choose another `.vtu` output path. Cell labels are stored as `label` data.
 Use `--exclude-labels LABEL [LABEL ...]` to set selected input labels to zero,
 or `--include-labels LABEL [LABEL ...]` to set every label not selected to
 zero. These options are mutually exclusive. For example, to mesh only labels
 1 and 3, pass `--include-labels 1 3`.
+Pass `--unify-labels` to map every retained nonzero label to 1 after selection.
+This makes the retained regions a single label for meshing and therefore
+changes how label smoothing affects their boundaries.
 The equivalent Pixi task forwards arguments to the CLI:
 
 ```sh
@@ -82,6 +118,13 @@ The smoother computes weights for all labels, including background, as CGAL's
 weight generator does. It uses the lengths of the voxel-axis vectors as image
 spacing. For sheared affines this is an approximation to isotropic smoothing
 in world space.
+
+`tetrahedra_size` may also be a 3-D nibabel spatial image with the same shape
+and affine as the label image. Its data must be finite and strictly positive,
+and each value is interpreted as a local circumradius bound in world units.
+CGAL samples the field by trilinear interpolation in voxel coordinates, using
+the nearest edge values outside the voxel-center range. The image values are
+size bounds, not distances to a border.
 
 The result is a `TetrahedralMesh` with `vertices` shaped `(n_vertices, 3)` and
 dtype `float64`, `tetrahedra` shaped `(n_tetrahedra, 4)` and dtype `uint32`, and

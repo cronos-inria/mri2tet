@@ -226,6 +226,127 @@ struct WeightedLabelView {
     }
 };
 
+/** A constant or trilinearly sampled cell circumradius bound. */
+struct CellSizeField {
+    double constant_size;
+    const double* values;
+    std::array<std::size_t, 3> shape;
+    const double* world_to_voxel;
+
+    double operator()(
+        const Point& point,
+        int,
+        const MeshDomain::Index&) const {
+        if (values == nullptr) {
+            return constant_size;
+        }
+        const double x = CGAL::to_double(point.x());
+        const double y = CGAL::to_double(point.y());
+        const double z = CGAL::to_double(point.z());
+        std::array<double, 3> voxel = {
+            world_to_voxel[0] * x + world_to_voxel[1] * y +
+                world_to_voxel[2] * z + world_to_voxel[3],
+            world_to_voxel[4] * x + world_to_voxel[5] * y +
+                world_to_voxel[6] * z + world_to_voxel[7],
+            world_to_voxel[8] * x + world_to_voxel[9] * y +
+                world_to_voxel[10] * z + world_to_voxel[11],
+        };
+        std::array<std::size_t, 3> lower{};
+        std::array<double, 3> fraction{};
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            voxel[axis] = std::clamp(
+                voxel[axis], 0.0, static_cast<double>(shape[axis] - 1));
+            lower[axis] = static_cast<std::size_t>(std::floor(voxel[axis]));
+            fraction[axis] = voxel[axis] - static_cast<double>(lower[axis]);
+        }
+
+        double result = 0.0;
+        for (std::size_t di = 0; di < 2; ++di) {
+            const std::size_t i = (std::min)(lower[0] + di, shape[0] - 1);
+            const double wi = di == 0 ? 1.0 - fraction[0] : fraction[0];
+            for (std::size_t dj = 0; dj < 2; ++dj) {
+                const std::size_t j = (std::min)(lower[1] + dj, shape[1] - 1);
+                const double wj = dj == 0 ? 1.0 - fraction[1] : fraction[1];
+                for (std::size_t dk = 0; dk < 2; ++dk) {
+                    const std::size_t k = (std::min)(lower[2] + dk, shape[2] - 1);
+                    const double wk = dk == 0 ? 1.0 - fraction[2] : fraction[2];
+                    const std::size_t index =
+                        (i * shape[1] + j) * shape[2] + k;
+                    result += values[index] * wi * wj * wk;
+                }
+            }
+        }
+        return result;
+    }
+};
+
+template <typename SizingField>
+py::tuple generate_mesh(
+    const MeshDomain& domain,
+    const SizingField& sizing_field,
+    double distance) {
+    MeshCriteria criteria(
+        parameters::cell_size(sizing_field).facet_distance(distance));
+    C3t3 mesh;
+    {
+        // Meshing can be expensive and does not access Python objects, so let
+        // other Python threads run while CGAL constructs the mesh.
+        py::gil_scoped_release release;
+        mesh = CGAL::make_mesh_3<C3t3>(domain, criteria);
+    }
+
+    using VertexHandle = Triangulation::Vertex_handle;
+    const auto begin = mesh.cells_in_complex_begin();
+    const auto end = mesh.cells_in_complex_end();
+    if (begin == end) {
+        throw std::runtime_error("CGAL generated an empty tetrahedral mesh.");
+    }
+    std::map<VertexHandle, std::size_t> vertex_indices;
+    std::size_t tetrahedron_count = 0;
+    for (auto cell = begin; cell != end; ++cell) {
+        ++tetrahedron_count;
+        for (int local_index = 0; local_index < 4; ++local_index) {
+            vertex_indices.emplace(cell->vertex(local_index), vertex_indices.size());
+        }
+    }
+    if (vertex_indices.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("The mesh has too many vertices for uint32 indices.");
+    }
+    if (vertex_indices.size() >
+            static_cast<std::size_t>(std::numeric_limits<py::ssize_t>::max()) ||
+        tetrahedron_count >
+            static_cast<std::size_t>(std::numeric_limits<py::ssize_t>::max())) {
+        throw std::overflow_error("The mesh is too large for a NumPy array.");
+    }
+
+    py::array_t<double> vertices({
+        static_cast<py::ssize_t>(vertex_indices.size()), py::ssize_t{3}});
+    py::array_t<std::uint32_t> tetrahedra({
+        static_cast<py::ssize_t>(tetrahedron_count), py::ssize_t{4}});
+    py::array_t<std::int32_t> cell_labels({
+        static_cast<py::ssize_t>(tetrahedron_count)});
+    auto vertex_output = vertices.mutable_unchecked<2>();
+    auto tetrahedron_output = tetrahedra.mutable_unchecked<2>();
+    auto label_output = cell_labels.mutable_unchecked<1>();
+    for (const auto& [vertex, index] : vertex_indices) {
+        const Point& point = vertex->point().point();
+        vertex_output(index, 0) = CGAL::to_double(point.x());
+        vertex_output(index, 1) = CGAL::to_double(point.y());
+        vertex_output(index, 2) = CGAL::to_double(point.z());
+    }
+    std::size_t tetrahedron_index = 0;
+    for (auto cell = begin; cell != end; ++cell, ++tetrahedron_index) {
+        for (int local_index = 0; local_index < 4; ++local_index) {
+            tetrahedron_output(tetrahedron_index, local_index) =
+                static_cast<std::uint32_t>(vertex_indices.at(cell->vertex(local_index)));
+        }
+        label_output(tetrahedron_index) =
+            static_cast<std::int32_t>(cell->subdomain_index());
+    }
+    return py::make_tuple(
+        std::move(vertices), std::move(tetrahedra), std::move(cell_labels));
+}
+
 /**
  * Generate a tetrahedral mesh for a labelled volume.
  *
@@ -239,6 +360,7 @@ py::tuple create(
     py::array_t<double, py::array::c_style> affine,
     py::array_t<double, py::array::c_style> bounds,
     double tetrahedra_size,
+    py::object sizing_field_object,
     double distance,
     double smoothing_sigma) {
     const py::buffer_info buffer = labels.request();
@@ -274,70 +396,16 @@ py::tuple create(
     WeightedLabelView view{
         label_image, weights, shape, inverse_affine};
     MeshDomain domain(view, domain_bbox);
-    MeshCriteria criteria(
-        parameters::cell_size(tetrahedra_size).facet_distance(distance));
-    C3t3 mesh;
-    {
-        // Meshing can be expensive and does not access Python objects, so let
-        // other Python threads run while CGAL constructs the mesh.
-        py::gil_scoped_release release;
-        mesh = CGAL::make_mesh_3<C3t3>(domain, criteria);
+    py::array_t<double, py::array::c_style> sizing_field;
+    const double* sizing_values = nullptr;
+    if (!sizing_field_object.is_none()) {
+        sizing_field = py::reinterpret_borrow<
+            py::array_t<double, py::array::c_style>>(sizing_field_object);
+        sizing_values = static_cast<const double*>(sizing_field.data());
     }
-
-    using VertexHandle = Triangulation::Vertex_handle;
-    const auto begin = mesh.cells_in_complex_begin();
-    const auto end = mesh.cells_in_complex_end();
-    if (begin == end) {
-        throw std::runtime_error("CGAL generated an empty tetrahedral mesh.");
-    }
-    std::map<VertexHandle, std::size_t> vertex_indices;
-    std::size_t tetrahedron_count = 0;
-    // Assign each distinct mesh vertex one compact array index while counting
-    // cells. The map also lets the output pass reuse those indices per cell.
-    for (auto cell = begin; cell != end; ++cell) {
-        ++tetrahedron_count;
-        for (int local_index = 0; local_index < 4; ++local_index) {
-            vertex_indices.emplace(cell->vertex(local_index), vertex_indices.size());
-        }
-    }
-    if (vertex_indices.size() > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("The mesh has too many vertices for uint32 indices.");
-    }
-    if (vertex_indices.size() >
-            static_cast<std::size_t>(std::numeric_limits<py::ssize_t>::max()) ||
-        tetrahedron_count >
-            static_cast<std::size_t>(std::numeric_limits<py::ssize_t>::max())) {
-        throw std::overflow_error("The mesh is too large for a NumPy array.");
-    }
-
-    py::array_t<double> vertices({
-        static_cast<py::ssize_t>(vertex_indices.size()), py::ssize_t{3}});
-    py::array_t<std::uint32_t> tetrahedra({
-        static_cast<py::ssize_t>(tetrahedron_count), py::ssize_t{4}});
-    py::array_t<std::int32_t> cell_labels({
-        static_cast<py::ssize_t>(tetrahedron_count)});
-    auto vertex_output = vertices.mutable_unchecked<2>();
-    auto tetrahedron_output = tetrahedra.mutable_unchecked<2>();
-    auto label_output = cell_labels.mutable_unchecked<1>();
-
-    // Emit point coordinates in the exact order established by vertex_indices.
-    for (const auto& [vertex, index] : vertex_indices) {
-        const Point& point = vertex->point().point();
-        vertex_output(index, 0) = CGAL::to_double(point.x());
-        vertex_output(index, 1) = CGAL::to_double(point.y());
-        vertex_output(index, 2) = CGAL::to_double(point.z());
-    }
-    std::size_t tetrahedron_index = 0;
-    for (auto cell = begin; cell != end; ++cell, ++tetrahedron_index) {
-        for (int local_index = 0; local_index < 4; ++local_index) {
-            tetrahedron_output(tetrahedron_index, local_index) =
-                static_cast<std::uint32_t>(vertex_indices.at(cell->vertex(local_index)));
-        }
-        label_output(tetrahedron_index) =
-            static_cast<std::int32_t>(cell->subdomain_index());
-    }
-    return py::make_tuple(
-        std::move(vertices), std::move(tetrahedra), std::move(cell_labels));
+    const CellSizeField cell_size{
+        tetrahedra_size, sizing_values, shape, inverse_affine};
+    return generate_mesh(domain, cell_size, distance);
 }
 
 PYBIND11_MODULE(_mesh, module) {
@@ -352,6 +420,7 @@ PYBIND11_MODULE(_mesh, module) {
         py::arg("affine").noconvert(),
         py::arg("bounds").noconvert(),
         py::arg("tetrahedra_size"),
+        py::arg("sizing_field"),
         py::arg("distance"),
         py::arg("smoothing_sigma"),
         "Generate a tetrahedral mesh and retain integer subdomain labels. "

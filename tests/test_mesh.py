@@ -21,7 +21,7 @@ def test_tetrahedralize_returns_labelled_mesh():
         ]
     )
     image = nib.Nifti1Image(data, affine)
-    mesh = mri2tet.tetrahedralize(image, tetrahedra_size=2.0, distance=0.5)
+    mesh = mri2tet.tetrahedralize(image, tetrahedra_size=2, distance=0.5)
 
     assert mesh.vertices.ndim == 2 and mesh.vertices.shape[1] == 3
     assert mesh.vertices.dtype == np.float64
@@ -40,6 +40,60 @@ def test_tetrahedralize_accepts_mgh_image():
     mesh = mri2tet.tetrahedralize(image, tetrahedra_size=2.0, distance=0.5)
 
     assert set(np.unique(mesh.labels)) == {4}
+
+
+def test_tetrahedralize_accepts_image_sizing_field():
+    data = np.zeros((5, 5, 5), dtype=np.int16)
+    data[1:4, 1:4, 1:4] = 4
+    labels = nib.Nifti1Image(data, np.eye(4))
+    sizes = nib.Nifti1Image(np.full(data.shape, 1.5), np.eye(4))
+
+    mesh = mri2tet.tetrahedralize(
+        labels, tetrahedra_size=sizes, distance=0.5
+    )
+
+    assert set(np.unique(mesh.labels)) == {4}
+    assert np.all(np.isfinite(mesh.vertices))
+
+
+def test_tetrahedralize_refines_smaller_sizing_field_region():
+    data = np.ones((8, 8, 8), dtype=np.int16)
+    labels = nib.Nifti1Image(data, np.eye(4))
+    sizes_data = np.full(data.shape, 1.5, dtype=np.float64)
+    sizes_data[:4] = 0.5
+    sizes = nib.Nifti1Image(sizes_data, np.eye(4))
+
+    mesh = mri2tet.tetrahedralize(
+        labels,
+        tetrahedra_size=sizes,
+        distance=1.0,
+        smoothing_sigma=0.5,
+    )
+
+    centroids = mesh.vertices[mesh.tetrahedra].mean(axis=1)
+    fine_region_cells = np.count_nonzero(centroids[:, 0] < 4.0)
+    coarse_region_cells = np.count_nonzero(centroids[:, 0] >= 4.0)
+    assert fine_region_cells > coarse_region_cells
+
+
+@pytest.mark.parametrize(
+    ("sizing_data", "sizing_affine", "message"),
+    [
+        (np.ones((2, 2, 2)), np.eye(4), "same 3-D shape"),
+        (np.ones((3, 3, 3)), np.diag([2.0, 1.0, 1.0, 1.0]), "same affine"),
+        (np.zeros((3, 3, 3)), np.eye(4), "finite and positive"),
+        (np.full((3, 3, 3), np.nan), np.eye(4), "finite and positive"),
+        (np.full((3, 3, 3), -1.0), np.eye(4), "finite and positive"),
+    ],
+)
+def test_tetrahedralize_rejects_invalid_image_sizing_field(
+    sizing_data, sizing_affine, message
+):
+    labels = nib.Nifti1Image(np.ones((3, 3, 3), dtype=np.int16), np.eye(4))
+    sizes = nib.Nifti1Image(sizing_data, sizing_affine)
+
+    with pytest.raises(ValueError, match=message):
+        mri2tet.tetrahedralize(labels, tetrahedra_size=sizes)
 
 
 def test_tetrahedralize_rejects_non_integer_labels():
