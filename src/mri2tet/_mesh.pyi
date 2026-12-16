@@ -12,6 +12,7 @@ Vertices: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 Tetrahedra: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.uint32]]
 Affine: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 Bounds: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.float64]]
+SizeField: TypeAlias = np.ndarray[tuple[int, int, int], np.dtype[np.float64]]
 
 
 def create(
@@ -20,6 +21,7 @@ def create(
     affine: Affine,
     bounds: Bounds,
     tetrahedra_size: float,
+    sizing_field: SizeField | None,
     distance: float,
     smoothing_sigma: float,
 ) -> tuple[Vertices, Tetrahedra, Labels]:
@@ -32,6 +34,9 @@ def create(
     :param bounds: C-contiguous world-coordinate bounds with shape ``(2, 3)``,
         ordered as lower and upper corners.
     :param tetrahedra_size: Maximum target cell circumradius in world units.
+    :param sizing_field: Optional C-contiguous ``float64`` size array with
+        shape ``(i, j, k)``. Values are positive circumradius bounds in world
+        units and are sampled by trilinear interpolation.
     :param distance: Maximum target facet approximation distance in world
         units.
     :param smoothing_sigma: Gaussian label-weights standard deviation in

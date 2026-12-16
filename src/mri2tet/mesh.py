@@ -23,6 +23,7 @@ Tetrahedra: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.uint32]]
 CellLabels: TypeAlias = np.ndarray[tuple[int], np.dtype[np.int32]]
 Affine: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.float64]]
 Bounds: TypeAlias = np.ndarray[tuple[int, int], np.dtype[np.float64]]
+SizeField: TypeAlias = np.ndarray[tuple[int, int, int], np.dtype[np.float64]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +77,7 @@ def _positive_finite(value: float, name: str) -> float:
 
 def tetrahedralize(
     image: SpatialImage,
-    tetrahedra_size: float = 1.0,
+    tetrahedra_size: float | int | SpatialImage = 1.0,
     distance: float = 1.0,
     smoothing_sigma: float = 1.0,
 ) -> TetrahedralMesh:
@@ -95,8 +96,11 @@ def tetrahedralize(
     :param image: Three-dimensional nibabel spatial image containing finite,
         integer-valued labels that fit in ``int32``. At least one voxel must
         have a nonzero label.
-    :param tetrahedra_size: Upper bound on the tetrahedron circumradius, in
-        world-coordinate units. Must be finite and positive.
+    :param tetrahedra_size: Positive finite upper bound on the tetrahedron
+        circumradius in world units, or a spatial image containing a positive
+        finite bound at each voxel. A size image must match ``image`` in shape
+        and affine. Its values are sampled by trilinear interpolation, with
+        edge values used outside the voxel-center range.
     :param distance: Maximum facet approximation distance, in world-coordinate
         units. Must be finite and positive.
     :param smoothing_sigma: Standard deviation for CGAL's Gaussian label
@@ -105,9 +109,10 @@ def tetrahedralize(
         positive.
     :returns: A :class:`TetrahedralMesh` containing world-coordinate vertices,
         tetrahedron connectivity, and one label per tetrahedron.
-    :raises TypeError: If the image data are not numeric.
+    :raises TypeError: If the label or sizing image contains non-numeric data.
     :raises ValueError: If the image is not 3-D, contains invalid labels, has
-        an empty labelled domain, or has a non-finite or non-invertible affine.
+        an empty labelled domain, has an invalid affine, or if the sizing image
+        does not match the label image or contains invalid size values.
     """
     data = np.asanyarray(image.dataobj)
     if data.ndim != 3:
@@ -171,12 +176,54 @@ def tetrahedralize(
     if not np.all(np.isfinite(world_bounds)):
         raise ValueError("image affine must produce finite world-space bounds.")
 
+    sizing_field: SizeField | None = None
+    if isinstance(tetrahedra_size, SpatialImage):
+        sizing_image = tetrahedra_size
+        sizing_data = np.asanyarray(sizing_image.dataobj)
+        if sizing_data.ndim != 3 or sizing_data.shape != data.shape:
+            raise ValueError(
+                "tetrahedra_size image must have the same 3-D shape as image."
+            )
+        sizing_affine = np.asarray(sizing_image.affine, dtype=np.float64)
+        if sizing_affine.shape != (4, 4) or not np.array_equal(
+            sizing_affine, affine
+        ):
+            raise ValueError(
+                "tetrahedra_size image must have the same affine as image."
+            )
+        if not np.issubdtype(sizing_data.dtype, np.number) or np.iscomplexobj(
+            sizing_data
+        ):
+            raise TypeError("tetrahedra_size image data must be real numeric values.")
+        try:
+            sizing_finite = np.isfinite(sizing_data)
+        except TypeError as error:
+            raise TypeError("tetrahedra_size image data must be numeric.") from error
+        if not np.all(sizing_finite):
+            raise ValueError(
+                "tetrahedra_size image values must be finite and positive."
+            )
+        if np.any(sizing_data <= 0.0):
+            raise ValueError(
+                "tetrahedra_size image values must be finite and positive."
+            )
+        sizing_field_data = np.ascontiguousarray(sizing_data, dtype=np.float64)
+        if not np.all(np.isfinite(sizing_field_data)):
+            raise ValueError(
+                "tetrahedra_size image values must be finite and positive."
+            )
+        sizing_field = cast(SizeField, sizing_field_data)
+        scalar_size = 1.0
+    else:
+        scalar_size = _positive_finite(tetrahedra_size, "tetrahedra_size")
+
     vertices, tetrahedra, labels = _mesh.create(
         label_volume,
         world_to_voxel,
         forward_affine,
         world_bounds,
-        _positive_finite(tetrahedra_size, "tetrahedra_size"),
+        scalar_size,
+        sizing_field,
         _positive_finite(distance, "distance"),
         _positive_finite(smoothing_sigma, "smoothing_sigma"),
     )
